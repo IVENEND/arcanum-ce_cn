@@ -6,7 +6,259 @@
 #include "tig/rect.h"
 #include "tig/video.h"
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#pragma comment(lib, "gdi32.lib")
+#endif
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
 #define FONT_STACK_SIZE 20
+#define CJK_CACHE_SIZE 2048
+#define CJK_FONT_SCALE 0.90f
+#define CJK_FONT_NAME L"SimSun" // 可改为 L"SimHei"(黑体) 或 L"Microsoft YaHei"(微软雅黑)
+
+typedef struct CjkGlyphCacheEntry {
+    unsigned int key; // (codepoint << 8) | (pixel_height & 0xFF)
+    unsigned char* bitmap;
+    int w;
+    int h;
+    int xoff;
+    int yoff;
+    int advance;
+    int baseline;
+} CjkGlyphCacheEntry;
+
+#ifdef _WIN32
+static HDC g_cjk_hdc = NULL;
+#endif
+static bool g_cjk_ready = false;
+static CjkGlyphCacheEntry g_cjk_cache[CJK_CACHE_SIZE];
+
+static bool is_gbk_char(const char* s, int remaining)
+{
+    if (remaining < 2 || s[0] == '\0' || s[1] == '\0') {
+        return false;
+    }
+    unsigned char b0 = (unsigned char)s[0];
+    unsigned char b1 = (unsigned char)s[1];
+    return (b0 >= 0x81 && b0 <= 0xFE && b1 >= 0x40 && b1 <= 0xFE && b1 != 0x7F);
+}
+
+static int gbk_to_unicode(const char* s)
+{
+#ifdef _WIN32
+    wchar_t wch = 0;
+    if (MultiByteToWideChar(936, 0, s, 2, &wch, 1) == 1) {
+        return (int)wch;
+    }
+#endif
+    return '?';
+}
+
+static void cjk_font_init(void)
+{
+    memset(g_cjk_cache, 0, sizeof(g_cjk_cache));
+#ifdef _WIN32
+    g_cjk_hdc = CreateCompatibleDC(NULL);
+    g_cjk_ready = (g_cjk_hdc != NULL);
+#else
+    g_cjk_ready = false;
+#endif
+}
+
+static void cjk_font_exit(void)
+{
+    for (int i = 0; i < CJK_CACHE_SIZE; i++) {
+        if (g_cjk_cache[i].bitmap) {
+            free(g_cjk_cache[i].bitmap);
+            g_cjk_cache[i].bitmap = NULL;
+        }
+        g_cjk_cache[i].key = 0;
+    }
+#ifdef _WIN32
+    if (g_cjk_hdc) {
+        DeleteDC(g_cjk_hdc);
+        g_cjk_hdc = NULL;
+    }
+#endif
+    g_cjk_ready = false;
+}
+
+static CjkGlyphCacheEntry* cjk_get_glyph(int codepoint, int pixel_height)
+{
+#ifdef _WIN32
+    if (!g_cjk_ready || !g_cjk_hdc || pixel_height <= 0) {
+        return NULL;
+    }
+    if (pixel_height > 255) {
+        pixel_height = 255;
+    }
+
+    unsigned int key = ((unsigned int)codepoint << 8) | (unsigned int)pixel_height;
+    unsigned int idx = (key * 2654435761u) % CJK_CACHE_SIZE;
+    CjkGlyphCacheEntry* entry = &g_cjk_cache[idx];
+
+    if (entry->key == key) {
+        return entry;
+    }
+
+    if (entry->bitmap) {
+        free(entry->bitmap);
+        entry->bitmap = NULL;
+    }
+
+    int scaled_h = (int)((float)pixel_height * CJK_FONT_SCALE + 0.5f);
+    if (scaled_h < 8) {
+        scaled_h = 8;
+    }
+
+    bool use_bitmap = (scaled_h <= 18);
+    HFONT hfont = CreateFontW(
+        -scaled_h, 0, 0, 0,
+        FW_NORMAL, FALSE, FALSE, FALSE,
+        GB2312_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        use_bitmap ? NONANTIALIASED_QUALITY : ANTIALIASED_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE,
+        CJK_FONT_NAME);
+
+    if (!hfont) {
+        return NULL;
+    }
+
+    HGDIOBJ old_font = SelectObject(g_cjk_hdc, hfont);
+
+    TEXTMETRICW tm;
+    memset(&tm, 0, sizeof(tm));
+    GetTextMetricsW(g_cjk_hdc, &tm);
+
+    GLYPHMETRICS gm;
+    memset(&gm, 0, sizeof(gm));
+    MAT2 mat = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };
+    UINT fmt = use_bitmap ? GGO_BITMAP : GGO_GRAY8_BITMAP;
+
+    DWORD buf_size = GetGlyphOutlineW(g_cjk_hdc, (UINT)codepoint, fmt, &gm, 0, NULL, &mat);
+    entry->w = (int)gm.gmBlackBoxX;
+    entry->h = (int)gm.gmBlackBoxY;
+    entry->xoff = (int)gm.gmptGlyphOrigin.x;
+    entry->yoff = -(int)gm.gmptGlyphOrigin.y;
+    entry->advance = (int)gm.gmCellIncX;
+    if (entry->advance <= 0) {
+        entry->advance = scaled_h;
+    }
+
+    int y_pad = (pixel_height - scaled_h) / 2;
+    entry->baseline = y_pad + (int)tm.tmAscent;
+    entry->key = key;
+
+    if (buf_size != GDI_ERROR && buf_size > 0 && entry->w > 0 && entry->h > 0) {
+        unsigned char* raw = (unsigned char*)malloc(buf_size);
+        if (raw) {
+            if (GetGlyphOutlineW(g_cjk_hdc, (UINT)codepoint, fmt, &gm, buf_size, raw, &mat) != GDI_ERROR) {
+                entry->bitmap = (unsigned char*)malloc((size_t)(entry->w * entry->h));
+                if (entry->bitmap) {
+                    if (use_bitmap) {
+                        int stride = ((entry->w + 31) / 32) * 4;
+                        for (int r = 0; r < entry->h; r++) {
+                            const unsigned char* src_row = raw + r * stride;
+                            unsigned char* dst_row = entry->bitmap + r * entry->w;
+                            for (int c = 0; c < entry->w; c++) {
+                                dst_row[c] = (src_row[c >> 3] & (0x80 >> (c & 7))) ? 255 : 0;
+                            }
+                        }
+                    } else {
+                        int stride = (entry->w + 3) & ~3;
+                        for (int r = 0; r < entry->h; r++) {
+                            const unsigned char* src_row = raw + r * stride;
+                            unsigned char* dst_row = entry->bitmap + r * entry->w;
+                            for (int c = 0; c < entry->w; c++) {
+                                int v = (src_row[c] * 255) / 64;
+                                dst_row[c] = (unsigned char)(v > 255 ? 255 : v);
+                            }
+                        }
+                    }
+                }
+            }
+            free(raw);
+        }
+    }
+
+    SelectObject(g_cjk_hdc, old_font);
+    DeleteObject(hfont);
+
+    return entry;
+#else
+    (void)codepoint;
+    (void)pixel_height;
+    return NULL;
+#endif
+}
+
+static void cjk_draw_glyph(TigVideoBuffer* video_buffer, CjkGlyphCacheEntry* g, int x, int y, tig_color_t color, bool add_blend)
+{
+    if (!g || !g->bitmap || g->w <= 0 || g->h <= 0) {
+        return;
+    }
+
+    TigVideoBufferData vb_data;
+    if (tig_video_buffer_data(video_buffer, &vb_data) != TIG_OK) {
+        return;
+    }
+
+    bool need_unlock = false;
+    if ((vb_data.flags & TIG_VIDEO_BUFFER_LOCKED) == 0) {
+        if (tig_video_buffer_lock(video_buffer) != TIG_OK) {
+            return;
+        }
+        need_unlock = true;
+        if (tig_video_buffer_data(video_buffer, &vb_data) != TIG_OK) {
+            tig_video_buffer_unlock(video_buffer);
+            return;
+        }
+    }
+
+    if (vb_data.pixels != NULL && vb_data.bpp == 32) {
+        int dst_x0 = x + g->xoff;
+        int dst_y0 = y + g->baseline + g->yoff;
+
+        for (int row = 0; row < g->h; row++) {
+            int py = dst_y0 + row;
+            if (py < 0 || py >= vb_data.height) {
+                continue;
+            }
+            uint32_t* dst_row = (uint32_t*)((uint8_t*)vb_data.pixels + py * vb_data.pitch);
+            const unsigned char* src_row = g->bitmap + row * g->w;
+
+            for (int col = 0; col < g->w; col++) {
+                int px = dst_x0 + col;
+                if (px < 0 || px >= vb_data.width) {
+                    continue;
+                }
+                int alpha = src_row[col];
+                if (alpha == 0) {
+                    continue;
+                }
+                tig_color_t dst_color = dst_row[px];
+                if (add_blend) {
+                    tig_color_t scaled = tig_color_blend_alpha(color, tig_color_make(0, 0, 0), alpha);
+                    dst_row[px] = tig_color_add(scaled, dst_color);
+                } else {
+                    dst_row[px] = tig_color_blend_alpha(color, dst_color, alpha);
+                }
+            }
+        }
+    }
+
+    if (need_unlock) {
+        tig_video_buffer_unlock(video_buffer);
+    }
+}
 
 static int sub_535850(TigVideoBuffer* video_buffer, const char* str, int length, TigArtBlitInfo* blit_info, bool shadow);
 static int sub_535C40(tig_art_id_t font_art_id, const char* str, int max_width, int* width_ptr);
@@ -31,6 +283,8 @@ int tig_font_init(TigInitInfo* init_info)
 
     (void)init_info;
 
+    cjk_font_init();
+
     tig_font_stack_index = -1;
     tig_font_shadow_color = tig_color_make(10, 10, 10);
 
@@ -52,6 +306,7 @@ void tig_font_exit(void)
 {
     tig_font_pop();
     tig_font_destroy(tig_font_default_font);
+    cjk_font_exit();
 }
 
 // 0x5352E0
@@ -131,12 +386,12 @@ void tig_font_measure(TigFont* font)
     if (str != NULL) {
         glyph_height = 0;
         lines = 1;
-        if (font->width != 0) {
-            if (!tig_font_glyph_data(tig_font_stack[tig_font_stack_index]->art_id, str[0], &glyph_width, &glyph_height, &glyph_dx, &glyph_dy)) {
-                font->height = 0;
-                return;
-            }
+        if (!tig_font_glyph_data(tig_font_stack[tig_font_stack_index]->art_id, ' ', &glyph_width, &glyph_height, &glyph_dx, &glyph_dy)) {
+            font->height = 0;
+            return;
+        }
 
+        if (font->width != 0) {
             pos = 0;
             for (;;) {
                 line_length = sub_535C40(tig_font_stack[tig_font_stack_index]->art_id, &(str[pos]), font->width, &line_width);
@@ -156,6 +411,14 @@ void tig_font_measure(TigFont* font)
         } else {
             pos = 0;
             while (str[pos] != '\0') {
+                if (g_cjk_ready && is_gbk_char(&str[pos], 2)) {
+                    int cp = gbk_to_unicode(&str[pos]);
+                    CjkGlyphCacheEntry* g = cjk_get_glyph(cp, glyph_height);
+                    width += g ? g->advance : glyph_height;
+                    pos += 2;
+                    continue;
+                }
+
                 if (!tig_font_glyph_data(tig_font_stack[tig_font_stack_index]->art_id, str[pos], &glyph_width, &glyph_height, &glyph_dx, &glyph_dy)) {
                     font->height = 0;
                     return;
@@ -352,15 +615,21 @@ int sub_535850(TigVideoBuffer* video_buffer, const char* str, int length, TigArt
     int glyph_dy;
     int glyph_height;
     int glyph_width;
+    int space_width;
+    int space_height;
+    int space_dx;
+    int space_dy;
     int pos;
     int rc;
 
-    // NOTE: Initialize to make compiler happy.
     glyph_dy = 0;
     rc = TIG_OK;
 
     blt_dst_rect_x = blit_info->dst_rect->x;
     blt_dst_rect_y = blit_info->dst_rect->y;
+
+    tig_font_glyph_data(tig_font_stack[tig_font_stack_index]->art_id, ' ',
+        &space_width, &space_height, &space_dx, &space_dy);
 
     for (pos = 0; pos < length; pos++) {
         if (str[pos] == '\0') {
@@ -368,6 +637,25 @@ int sub_535850(TigVideoBuffer* video_buffer, const char* str, int length, TigArt
         }
 
         if (str[pos] != '\n') {
+            if (g_cjk_ready && is_gbk_char(&str[pos], length - pos)) {
+                int cp = gbk_to_unicode(&str[pos]);
+                int target_h = space_height;
+                if ((tig_font_stack[tig_font_stack_index]->flags & TIG_FONT_SCALE) != 0) {
+                    target_h = (int)((float)target_h * tig_font_stack[tig_font_stack_index]->scale);
+                }
+                CjkGlyphCacheEntry* g = cjk_get_glyph(cp, target_h);
+                if (g) {
+                    bool add_blend = (!shadow) && ((tig_font_stack[tig_font_stack_index]->flags & TIG_FONT_BLEND_ADD) != 0);
+                    cjk_draw_glyph(video_buffer, g, blit_info->dst_rect->x, blit_info->dst_rect->y, blit_info->color, add_blend);
+                    blit_info->dst_rect->x += g->advance;
+                } else {
+                    blit_info->dst_rect->x += target_h;
+                }
+                glyph_dy = space_dy;
+                pos++; // Skip second byte of GBK char
+                continue;
+            }
+
             glyph_art_id = tig_art_id_frame_set(tig_font_stack[tig_font_stack_index]->art_id,
                 (unsigned char)str[pos] - 31);
 
@@ -479,20 +767,49 @@ int sub_535C40(tig_art_id_t font_art_id, const char* str, int max_width, int* wi
     int glyph_height;
     int glyph_dx;
     int glyph_dy;
+    int space_width;
+    int space_height;
+    int space_dx;
+    int space_dy;
     int pos;
     int prev;
     int width;
     int total_width;
+
+    if (!tig_font_glyph_data(font_art_id, ' ', &space_width, &space_height, &space_dx, &space_dy)) {
+        return -1;
+    }
 
     total_width = 0;
     prev = -1;
     pos = 0;
     while (str[pos] != '\0') {
         if (str[pos] == '\n') {
-            // Found NL, that's what we were looking for.
             prev = pos;
             *width_ptr = total_width;
             break;
+        }
+
+        if (g_cjk_ready && is_gbk_char(&str[pos], 2)) {
+            int cp = gbk_to_unicode(&str[pos]);
+            CjkGlyphCacheEntry* g = cjk_get_glyph(cp, space_height);
+            int cjk_w = g ? g->advance : space_height;
+
+            if (total_width + cjk_w > max_width) {
+                if (prev == -1) {
+                    // Force at least one CJK character on this line
+                    total_width += cjk_w;
+                    prev = pos + 1;
+                    *width_ptr = total_width;
+                }
+                break;
+            }
+
+            total_width += cjk_w;
+            prev = pos + 1; // Allow line break right after any CJK char
+            *width_ptr = total_width;
+            pos += 2;
+            continue;
         }
 
         if (!tig_font_glyph_data(font_art_id, (unsigned char)str[pos], &glyph_width, &glyph_height, &glyph_dx, &glyph_dy)) {
@@ -500,7 +817,6 @@ int sub_535C40(tig_art_id_t font_art_id, const char* str, int max_width, int* wi
         }
 
         if (str[pos] == ' ') {
-            // Found SPACE, save it as a candidate to be a line break.
             prev = pos;
             *width_ptr = total_width;
         }
@@ -514,7 +830,6 @@ int sub_535C40(tig_art_id_t font_art_id, const char* str, int max_width, int* wi
         total_width += glyph_dx;
 
         if (str[pos] == '-') {
-            // Found HYPHEN, save it a candidate to be a line break.
             prev = pos;
             *width_ptr = total_width;
         }

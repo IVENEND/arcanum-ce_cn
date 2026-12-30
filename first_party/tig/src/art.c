@@ -299,7 +299,7 @@ static TigArtCritterSize monster_specie_to_size_tbl[TIG_ART_MONSTER_SPECIE_COUNT
 };
 
 // 0x5BEA14
-static bool tig_art_mirroring_enabled = true;
+static bool tig_art_mirroring_enabled = false;
 
 // 0x5BEA18
 static int dword_5BEA18[4] = {
